@@ -3,9 +3,11 @@ import argparse
 import json
 import re
 import subprocess
+from datetime import datetime, timedelta, timezone
 
 REPOSITORY = "Muneer320/klicky"
 TRACKER = 396
+MAX_SNAPSHOT_REQUESTS = 150
 START = "<!-- contributor-tracker:start -->"
 END = "<!-- contributor-tracker:end -->"
 
@@ -82,16 +84,79 @@ def description(body):
 
 def people(assignees):
     # Links identify assignees without sending repeated @mention notifications.
-    return ", ".join(f"[{text(person['login'])}](https://github.com/{person['login']})" for person in assignees) or "Unassigned"
+    links = []
+    for person in assignees:
+        login = (person or {}).get("login")
+        links.append(f"[{text(login)}](https://github.com/{login})" if login else "Deleted account")
+    return ", ".join(links) or "Unassigned"
 
 
-def render(issues, pulls):
+def tracked(issue):
+    return not issue.get("pull_request") and issue["number"] != TRACKER and issue["state"] == "open"
+
+
+def same_user(person, assignee):
+    if not person or not assignee:
+        return False
+    if person.get("id") is not None and assignee.get("id") is not None:
+        return person["id"] == assignee["id"]
+    login = person.get("login")
+    return bool(login) and login.casefold() == (assignee.get("login") or "").casefold()
+
+
+def assignment_age(person, events, now):
+    """Match the subject of each event, including self-assignments, never the actor."""
+    history = []
+    for event in events:
+        if event.get("event") not in ("assigned", "unassigned"):
+            continue
+        if not same_user(person, event.get("assignee")):
+            continue
+        try:
+            when = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00"))
+        except (KeyError, AttributeError, ValueError, TypeError):
+            return "Unknown"
+        if when.tzinfo is None or when > now:
+            return "Unknown"
+        # GitHub timestamps have second precision. Break ties by event ID.
+        history.append((when, event.get("id") or 0, event["event"]))
+
+    # Repeated assignment notifications do not restart an uninterrupted period.
+    start = None
+    for when, _, action in sorted(history):
+        if action == "unassigned":
+            start = None
+        elif start is None:
+            start = when
+    if start is None:
+        return "Unknown"
+    periods = (now - start) // timedelta(hours=12)
+    if not periods:
+        return "Less than 0.5 days"
+    days = str(periods // 2) + (".5" if periods % 2 else "")
+    return "1 day" if periods == 2 else f"{days} days"
+
+
+def assigned_for(assignees, events, now):
+    parts = []
+    for person in assignees:
+        age = assignment_age(person, events, now)
+        if len(assignees) > 1:
+            login = text((person or {}).get("login")) or "Deleted account"
+            age = f"{login}: {age}"
+        parts.append(age)
+    return "; ".join(parts)
+
+
+def render(issues, pulls, *, histories=None, now=None):
+    histories = histories or {}
+    now = now or datetime.now(timezone.utc)
     groups = {name: [] for name in (
         "Available first contributions", "More available work", "Assigned issues",
         "Planning and reserved work", "Blocked and external dependencies", "Other open issues",
     )}
     for issue in sorted(issues, key=lambda item: item["number"]):
-        if issue.get("pull_request") or issue["number"] == TRACKER or issue["state"] != "open":
+        if not tracked(issue):
             continue
         labels = {label["name"] for label in issue["labels"]}
         if issue["assignees"]:
@@ -117,14 +182,23 @@ def render(issues, pulls):
         if not items:
             lines += ["None currently.", ""]
         else:
-            lines += ["| Issue | Description | Level | Labels | Assigned to |", "|---|---|---|---|---|"]
+            assigned = name == "Assigned issues"
+            header = "| Issue | Description | Level | Labels | Assigned to |"
+            if assigned:
+                header += " Assigned for |"
+            lines += [header, "|" + "---|" * (6 if assigned else 5)]
             for issue in items:
                 labels = sorted(label["name"] for label in issue["labels"])
                 levels = [label for label in labels if re.fullmatch(r"level [123]", label)]
                 level = text(", ".join(levels)) if levels else "Not graded"
                 shown_labels = ", ".join(text(label) for label in labels if label not in levels)
                 link = f"[#{issue['number']} {text(issue['title'])}](https://github.com/{REPOSITORY}/issues/{issue['number']})"
-                lines.append(f"| {link} | {description(issue.get('body'))} | {level} | {shown_labels} | {people(issue['assignees'])} |")
+                row = (f"| {link} | {description(issue.get('body'))} | {level} | "
+                       f"{shown_labels} | {people(issue['assignees'])} |")
+                if assigned:
+                    events = histories.get(issue["number"], [])
+                    row += f" {assigned_for(issue['assignees'], events, now)} |"
+                lines.append(row)
             lines.append("")
         lines += ["</details>", ""]
 
@@ -158,21 +232,47 @@ def replace_section(body, generated):
     return result
 
 
-def api(endpoint, payload=None, paginate=False):
+def api(endpoint, payload=None):
     command = ["gh", "api", endpoint]
-    if paginate:
-        command += ["--paginate", "--slurp"]
     if payload is not None:
         command += ["--method", "PATCH", "--input", "-"]
-    result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
-                            capture_output=True, text=True, encoding="utf-8", timeout=45, check=True)
-    return json.loads(result.stdout)
+    try:
+        result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
+                                capture_output=True, text=True, encoding="utf-8", timeout=20, check=True)
+        return json.loads(result.stdout)
+    except (subprocess.SubprocessError, OSError, ValueError) as error:
+        raise RuntimeError(f"GitHub API failed at {endpoint}. Check access and rate limits, then retry.") from error
 
 
-def snapshot():
-    issues = api(f"repos/{REPOSITORY}/issues?state=open&per_page=100", paginate=True)
-    pulls = api(f"repos/{REPOSITORY}/pulls?state=open&per_page=100", paginate=True)
-    return render([item for page in issues for item in page], [item for page in pulls for item in page])
+def snapshot(now=None):
+    now = now or datetime.now(timezone.utc)
+    # Share one request budget across all lists. Never render a truncated snapshot.
+    remaining = MAX_SNAPSHOT_REQUESTS
+
+    def pages(endpoint):
+        nonlocal remaining
+        rows = []
+        separator = "&" if "?" in endpoint else "?"
+        page = 1
+        while remaining:
+            remaining -= 1
+            batch = api(f"repos/{REPOSITORY}/{endpoint}{separator}per_page=100&page={page}")
+            if not isinstance(batch, list) or not all(isinstance(item, dict) for item in batch):
+                raise RuntimeError(f"Unexpected response for {endpoint}. Check GitHub API access.")
+            rows.extend(batch)
+            if len(batch) < 100:
+                return rows
+            page += 1
+        raise RuntimeError(f"Snapshot request budget exhausted at {endpoint}. Review pagination before retrying.")
+
+    issues = pages("issues?state=open")
+    pulls = pages("pulls?state=open")
+    histories = {}
+    for issue in issues:
+        number = issue["number"]
+        if tracked(issue) and issue["assignees"] and number not in histories:
+            histories[number] = pages(f"issues/{number}/events")
+    return render(issues, pulls, histories=histories, now=now)
 
 
 def main():
@@ -194,4 +294,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from error

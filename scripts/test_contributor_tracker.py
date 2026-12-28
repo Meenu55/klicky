@@ -1,7 +1,11 @@
-"""Regression checks for contributor-tracker text, grouping and counts."""
+"""Regression checks for tracker rendering, assignment history and publication."""
 import importlib.util
-from pathlib import Path
+import json
+import subprocess
 import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 SPEC = importlib.util.spec_from_file_location(
     "contributor_tracker", Path(__file__).with_name("update-contributor-tracker.py")
@@ -128,6 +132,157 @@ class TrackerGroupingTests(unittest.TestCase):
         for name in ("Planning and reserved work", "Blocked and external dependencies"):
             self.assertIn("None currently.", group(rendered, name, 0))
         self.assertNotIn("Planning, blocked and external dependencies", rendered)
+
+
+NOW = datetime(2026, 12, 28, 12, tzinfo=timezone.utc)
+USER = {"id": 17, "login": "sam"}
+
+
+def event(hours, action="assigned", person=USER, number=1):
+    return {
+        "id": number, "event": action, "assignee": person,
+        "created_at": (NOW - timedelta(hours=hours)).isoformat(),
+    }
+
+
+class AssignmentTests(unittest.TestCase):
+    def test_completed_half_days(self):
+        for hours, expected in (
+            (0, "Less than 0.5 days"), (11.999, "Less than 0.5 days"),
+            (12, "0.5 days"), (24, "1 day"), (40, "1.5 days"),
+            (72, "3 days"), (24012, "1000.5 days"), (-1, "Unknown"),
+        ):
+            with self.subTest(hours=hours):
+                self.assertEqual(tracker.assignment_age(USER, [event(hours)], NOW), expected)
+
+    def test_current_period_uses_ids_and_event_order(self):
+        old_login = {"id": 17, "login": "previous"}
+        history = [event(100), event(40, "unassigned", number=2)]
+        self.assertEqual(tracker.assignment_age(USER, history, NOW), "Unknown")
+        history += [
+            dict(event(40, person=old_login, number=3), actor=old_login),
+            event(10, "assigned", number=4), event(8, "edited"),
+            event(7, "unassigned", {"id": 18, "login": "sam"}),
+        ]
+        self.assertEqual(tracker.assignment_age(USER, reversed(history), NOW), "1.5 days")
+
+    def test_unavailable_or_unusable_history(self):
+        for history in ([], [event(24, person=None)], [event(24, person={"id": 99})],
+                        [dict(event(24), created_at=None)], [dict(event(24), created_at="bad")],
+                        [dict(event(24), created_at="2026-12-20T00:00:00")]):
+            with self.subTest(history=history):
+                self.assertEqual(tracker.assignment_age(USER, history, NOW), "Unknown")
+        self.assertEqual(tracker.people([None]), "Deleted account")
+
+    def test_only_assigned_table_gets_ages(self):
+        items = [issue(1, assignees=["Sam", "lee"]), issue(2), issue(3, assignees=["jo"])]
+        histories = {1: [event(24), event(12, person={"login": "lee"})]}
+        output = tracker.render(items, [], histories=histories, now=NOW)
+        self.assertEqual(output.count("| Assigned for |"), 1)
+        assigned = group(output, "Assigned issues", 2)
+        self.assertIn("| Assigned to | Assigned for |", assigned)
+        self.assertIn("| Sam: 1 day; lee: 0.5 days |", assigned)
+        self.assertIn("| Unknown |", assigned)
+        self.assertNotIn("Assigned for", group(output, "Other open issues", 1))
+
+    def test_merged_pull_does_not_hide_an_issue_that_remains_open(self):
+        pull = {"number": 5, "state": "closed", "merged": True, "body": "Part of #1"}
+        output = tracker.render([issue(1, assignees=["sam"])], [pull], now=NOW)
+        self.assertIn("[#1 Task 1]", group(output, "Assigned issues", 1))
+        self.assertIn("None currently.", group(output, "Open pull requests", 0))
+
+    def test_one_paginated_history_per_assigned_open_issue(self):
+        items = [
+            issue(1, assignees=["sam", "lee"]), issue(2),
+            issue(3, assignees=["sam"], state="closed"),
+            issue(4, assignees=["sam"], pull_request={"url": "example"}),
+            issue(tracker.TRACKER, assignees=["sam"]),
+        ]
+        with patch.object(tracker, "api", side_effect=[
+            items, [{"state": "closed"}], [event(72)] + [event(2, "edited")] * 99,
+            [event(20, "unassigned"), event(12), event(24, person={"login": "lee"})],
+        ]) as api:
+            output = tracker.snapshot(NOW)
+        self.assertIn("sam: 0.5 days; lee: 1 day", output)
+        self.assertNotIn("[#3 Task 3]", output)
+        self.assertEqual(api.call_count, 4)
+        self.assertEqual([call.args[0] for call in api.call_args_list[2:]], [
+            f"repos/{tracker.REPOSITORY}/issues/1/events?per_page=100&page={n}" for n in (1, 2)
+        ])
+
+    def test_invalid_event_page_is_not_empty_history(self):
+        with (
+            patch.object(
+                tracker,
+                "api",
+                side_effect=[
+                    [issue(1, assignees=["sam"])],
+                    [],
+                    {"message": "rate limit exceeded"},
+                ],
+            ),
+            self.assertRaisesRegex(RuntimeError, "issues/1/events"),
+        ):
+            tracker.snapshot(NOW)
+
+    @patch.object(tracker, "MAX_SNAPSHOT_REQUESTS", 3)
+    def test_request_budget_rejects_incomplete_snapshot(self):
+        with (
+            patch.object(tracker, "api", return_value=[{}] * 100) as api,
+            self.assertRaisesRegex(RuntimeError, "budget"),
+        ):
+            tracker.snapshot(NOW)
+        self.assertEqual(api.call_count, 3)
+
+    @patch("builtins.print")
+    def test_publish_only_when_the_displayed_age_changes(self, _print):
+        items = [issue(1, assignees=["sam"])]
+        events = [event(13)]
+        original = tracker.render(items, [], histories={1: events}, now=NOW)
+        body = "intro\n" + original + "\nfooter"
+        for hours, calls in ((1, 4), (11, 5)):
+            with (
+                self.subTest(hours=hours),
+                patch("sys.argv", ["tracker", "--publish"]),
+                patch.object(tracker, "datetime", wraps=datetime) as clock,
+                patch.object(
+                    tracker, "api", side_effect=[items, [], events, {"body": body}, {}]
+                ) as api,
+            ):
+                clock.now.return_value = NOW + timedelta(hours=hours)
+                tracker.main()
+                clock.now.assert_called_once_with(timezone.utc)
+                self.assertEqual(api.call_count, calls)
+                if calls == 5:
+                    api.assert_called_with(
+                        f"repos/{tracker.REPOSITORY}/issues/{tracker.TRACKER}",
+                        {"body": body.replace("0.5 days", "1 day")},
+                    )
+
+    def test_failed_event_read_never_reaches_publication(self):
+        for failure in (
+            subprocess.TimeoutExpired("gh", 20),
+            subprocess.CalledProcessError(1, "gh"),
+        ):
+            with (
+                self.subTest(failure=failure),
+                patch("sys.argv", ["tracker", "--publish"]),
+                patch.object(
+                    subprocess,
+                    "run",
+                    side_effect=[
+                        Mock(stdout=json.dumps([issue(1, assignees=["sam"])])),
+                        Mock(stdout="[]"),
+                        failure,
+                    ],
+                ) as run,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "issues/1/events"):
+                    tracker.main()
+                self.assertEqual(run.call_count, 3)
+                for call in run.call_args_list:
+                    self.assertNotIn("PATCH", call.args[0])
+                    self.assertGreater(call.kwargs["timeout"], 0)
 
 
 if __name__ == "__main__":
