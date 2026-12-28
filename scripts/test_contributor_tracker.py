@@ -166,6 +166,12 @@ class AssignmentTests(unittest.TestCase):
         ]
         self.assertEqual(tracker.assignment_age(USER, reversed(history), NOW), "1.5 days")
 
+    def test_maintainer_assigning_someone_else_does_not_become_assignee(self):
+        maintainer = {"id": 42, "login": "maintainer"}
+        history = [dict(event(36), actor=maintainer)]
+        self.assertEqual(tracker.assignment_age(USER, history, NOW), "1.5 days")
+        self.assertEqual(tracker.assignment_age(maintainer, history, NOW), "Unknown")
+
     def test_unavailable_or_unusable_history(self):
         for history in ([], [event(24, person=None)], [event(24, person={"id": 99})],
                         [dict(event(24), created_at=None)], [dict(event(24), created_at="bad")],
@@ -185,11 +191,27 @@ class AssignmentTests(unittest.TestCase):
         self.assertIn("| Unknown |", assigned)
         self.assertNotIn("Assigned for", group(output, "Other open issues", 1))
 
-    def test_merged_pull_does_not_hide_an_issue_that_remains_open(self):
-        pull = {"number": 5, "state": "closed", "merged": True, "body": "Part of #1"}
-        output = tracker.render([issue(1, assignees=["sam"])], [pull], now=NOW)
-        self.assertIn("[#1 Task 1]", group(output, "Assigned issues", 1))
-        self.assertIn("None currently.", group(output, "Open pull requests", 0))
+    def test_snapshot_follows_issue_state_when_a_pull_leaves_the_open_lists(self):
+        task = issue(1, assignees=["sam"])
+        pull = {"number": 5, "state": "open", "title": "Part of #1", "user": USER}
+        # The open-only endpoints omit merged PRs. A partial merge leaves
+        # the issue in the next snapshot, while a closing merge removes it.
+        with patch.object(tracker, "api", side_effect=[
+            [task, issue(5, pull_request={"url": "example"})], [pull], [event(24)],
+            [task], [], [event(24)],
+            [], [],
+        ]) as api:
+            before = tracker.snapshot(NOW)
+            partial = tracker.snapshot(NOW)
+            closed = tracker.snapshot(NOW)
+        self.assertIn("[#5 Part of #1]", group(before, "Open pull requests", 1))
+        self.assertIn("[#1 Task 1]", group(partial, "Assigned issues", 1))
+        self.assertIn("None currently.", group(partial, "Open pull requests", 0))
+        self.assertNotIn("[#1 Task 1]", closed)
+        self.assertEqual(api.call_count, 8)
+        for call in api.call_args_list:
+            if "/events?" not in call.args[0]:
+                self.assertIn("state=open", call.args[0])
 
     def test_one_paginated_history_per_assigned_open_issue(self):
         items = [
@@ -240,24 +262,50 @@ class AssignmentTests(unittest.TestCase):
         events = [event(13)]
         original = tracker.render(items, [], histories={1: events}, now=NOW)
         body = "intro\n" + original + "\nfooter"
-        for hours, calls in ((1, 4), (11, 5)):
+        for hours, calls in ((1, 4), (11, 6)):
             with (
                 self.subTest(hours=hours),
                 patch("sys.argv", ["tracker", "--publish"]),
                 patch.object(tracker, "datetime", wraps=datetime) as clock,
                 patch.object(
-                    tracker, "api", side_effect=[items, [], events, {"body": body}, {}]
+                    tracker, "api", side_effect=[items, [], events, {"body": body}, {"body": body}, {}]
                 ) as api,
             ):
                 clock.now.return_value = NOW + timedelta(hours=hours)
                 tracker.main()
                 clock.now.assert_called_once_with(timezone.utc)
                 self.assertEqual(api.call_count, calls)
-                if calls == 5:
+                if calls == 6:
                     api.assert_called_with(
                         f"repos/{tracker.REPOSITORY}/issues/{tracker.TRACKER}",
                         {"body": body.replace("0.5 days", "1 day")},
                     )
+
+    def test_intervening_edit_aborts_without_patch(self):
+        original = f"intro\n{tracker.START}old{tracker.END}\nfooter"
+        with (
+            patch("sys.argv", ["tracker", "--publish"]),
+            patch.object(tracker, "snapshot", return_value=tracker.render([], [])),
+            patch.object(tracker, "api", side_effect=[
+                {"body": original}, {"body": original + " edited"},
+            ]) as api,
+            self.assertRaisesRegex(RuntimeError, "body changed"),
+        ):
+            tracker.main()
+        self.assertEqual(api.call_count, 2)
+        for call in api.call_args_list:
+            self.assertEqual(call.args, (f"repos/{tracker.REPOSITORY}/issues/{tracker.TRACKER}",))
+
+    def test_deadline_limits_request_timeout_and_prevents_publication(self):
+        with (
+            patch("sys.argv", ["tracker", "--publish"]),
+            patch.object(tracker, "SNAPSHOT_SECONDS", 30),
+            patch.object(tracker.time, "monotonic", side_effect=[0, 0, 19, 30]),
+            patch.object(tracker, "api", side_effect=[[issue(1, assignees=["sam"])], []]) as api,
+            self.assertRaisesRegex(RuntimeError, "deadline"),
+        ):
+            tracker.main()
+        self.assertEqual([call.kwargs["timeout"] for call in api.call_args_list], [20, 11])
 
     def test_failed_event_read_never_reaches_publication(self):
         for failure in (

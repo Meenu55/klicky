@@ -3,11 +3,14 @@ import argparse
 import json
 import re
 import subprocess
+import time
 from datetime import datetime, timedelta, timezone
 
 REPOSITORY = "Muneer320/klicky"
 TRACKER = 396
 MAX_SNAPSHOT_REQUESTS = 150
+# Leave 90 seconds of the five-minute job for checkout and up to three publication calls.
+SNAPSHOT_SECONDS = 210
 START = "<!-- contributor-tracker:start -->"
 END = "<!-- contributor-tracker:end -->"
 
@@ -232,13 +235,13 @@ def replace_section(body, generated):
     return result
 
 
-def api(endpoint, payload=None):
+def api(endpoint, payload=None, *, timeout=20):
     command = ["gh", "api", endpoint]
     if payload is not None:
         command += ["--method", "PATCH", "--input", "-"]
     try:
         result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
-                                capture_output=True, text=True, encoding="utf-8", timeout=20, check=True)
+                                capture_output=True, text=True, encoding="utf-8", timeout=timeout, check=True)
         return json.loads(result.stdout)
     except (subprocess.SubprocessError, OSError, ValueError) as error:
         raise RuntimeError(f"GitHub API failed at {endpoint}. Check access and rate limits, then retry.") from error
@@ -248,6 +251,7 @@ def snapshot(now=None):
     now = now or datetime.now(timezone.utc)
     # Share one request budget across all lists. Never render a truncated snapshot.
     remaining = MAX_SNAPSHOT_REQUESTS
+    deadline = time.monotonic() + SNAPSHOT_SECONDS
 
     def pages(endpoint):
         nonlocal remaining
@@ -256,7 +260,11 @@ def snapshot(now=None):
         page = 1
         while remaining:
             remaining -= 1
-            batch = api(f"repos/{REPOSITORY}/{endpoint}{separator}per_page=100&page={page}")
+            seconds_left = deadline - time.monotonic()
+            if seconds_left <= 0:
+                raise RuntimeError(f"Snapshot deadline reached at {endpoint}. Check API latency and retry.")
+            url = f"repos/{REPOSITORY}/{endpoint}{separator}per_page=100&page={page}"
+            batch = api(url, timeout=min(20, seconds_left))
             if not isinstance(batch, list) or not all(isinstance(item, dict) for item in batch):
                 raise RuntimeError(f"Unexpected response for {endpoint}. Check GitHub API access.")
             rows.extend(batch)
@@ -272,7 +280,10 @@ def snapshot(now=None):
         number = issue["number"]
         if tracked(issue) and issue["assignees"] and number not in histories:
             histories[number] = pages(f"issues/{number}/events")
-    return render(issues, pulls, histories=histories, now=now)
+    generated = render(issues, pulls, histories=histories, now=now)
+    if time.monotonic() >= deadline:
+        raise RuntimeError("Snapshot deadline reached. Check API latency and retry.")
+    return generated
 
 
 def main():
@@ -287,6 +298,10 @@ def main():
     issue = api(endpoint)
     updated = replace_section(issue["body"], generated)
     if updated != issue["body"]:
+        # GitHub does not guarantee conditional issue writes. Recheck immediately
+        # before PATCH to catch edits since the initial read, including marker changes.
+        if api(endpoint)["body"] != issue["body"]:
+            raise RuntimeError("Tracker body changed during refresh. Review the edit and rerun.")
         api(endpoint, {"body": updated})
         print(f"Updated contributor tracker #{TRACKER}")
     else:
