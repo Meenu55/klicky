@@ -150,10 +150,19 @@ class AssignmentTests(unittest.TestCase):
         for hours, expected in (
             (0, "Less than 0.5 days"), (11.999, "Less than 0.5 days"),
             (12, "0.5 days"), (24, "1 day"), (40, "1.5 days"),
-            (72, "3 days"), (24012, "1000.5 days"), (-1, "Unknown"),
+            (72, "3 days"), (24012, "1000.5 days"),
         ):
             with self.subTest(hours=hours):
                 self.assertEqual(tracker.assignment_age(USER, [event(hours)], NOW), expected)
+
+    def test_self_assignment_counts_from_assignment_time(self):
+        history = [dict(event(24), actor=USER)]
+        self.assertEqual(tracker.assignment_age(USER, history, NOW), "1 day")
+
+    def test_future_assignment_is_unknown_until_next_snapshot(self):
+        history = [event(48), event(2, "unassigned", number=2), event(-1, number=3)]
+        self.assertEqual(tracker.assignment_age(USER, history, NOW), "Unknown")
+        self.assertEqual(tracker.assignment_age(USER, history, NOW + timedelta(hours=13)), "0.5 days")
 
     def test_current_period_uses_ids_and_event_order(self):
         old_login = {"id": 17, "login": "previous"}
@@ -221,7 +230,7 @@ class AssignmentTests(unittest.TestCase):
             issue(tracker.TRACKER, assignees=["sam"]),
         ]
         with patch.object(tracker, "api", side_effect=[
-            items, [{"state": "closed"}], [event(72)] + [event(2, "edited")] * 99,
+            items, [{"number": 6, "state": "closed"}], [event(72)] + [event(2, "edited")] * 99,
             [event(20, "unassigned"), event(12), event(24, person={"login": "lee"})],
         ]) as api:
             output = tracker.snapshot(NOW)
@@ -306,6 +315,27 @@ class AssignmentTests(unittest.TestCase):
         ):
             tracker.main()
         self.assertEqual([call.kwargs["timeout"] for call in api.call_args_list], [20, 11])
+
+    def test_overlapping_pages_abort_before_publication(self):
+        page = [issue(n) for n in range(1, 101)]
+        with (
+            patch("sys.argv", ["tracker", "--publish"]),
+            patch.object(tracker, "api", side_effect=[page, [page[-1]]]) as api,
+            self.assertRaisesRegex(RuntimeError, "Duplicate entry in open issues"),
+        ):
+            tracker.main()
+        self.assertEqual(api.call_count, 2)
+
+    def test_api_failure_preserves_status_without_raw_diagnostics(self):
+        failure = subprocess.CalledProcessError(
+            1, "gh", stderr="gh: API rate limit exceeded (HTTP 403) token=private-value"
+        )
+        with patch.object(subprocess, "run", side_effect=failure), self.assertRaises(RuntimeError) as caught:
+            tracker.api("issues/1/events")
+        message = str(caught.exception)
+        self.assertIn("HTTP 403", message)
+        self.assertIn("rate limited", message)
+        self.assertNotIn("private-value", message)
 
     def test_failed_event_read_never_reaches_publication(self):
         for failure in (

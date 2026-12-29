@@ -9,8 +9,8 @@ from datetime import datetime, timedelta, timezone
 REPOSITORY = "Muneer320/klicky"
 TRACKER = 396
 MAX_SNAPSHOT_REQUESTS = 150
-# Leave 90 seconds of the five-minute job for checkout and up to three publication calls.
-SNAPSHOT_SECONDS = 210
+# Reserve 60s for three publication calls and 90s for checkout and overhead.
+SNAPSHOT_SECONDS = 150
 START = "<!-- contributor-tracker:start -->"
 END = "<!-- contributor-tracker:end -->"
 
@@ -243,8 +243,24 @@ def api(endpoint, payload=None, *, timeout=20):
         result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
                                 capture_output=True, text=True, encoding="utf-8", timeout=timeout, check=True)
         return json.loads(result.stdout)
-    except (subprocess.SubprocessError, OSError, ValueError) as error:
-        raise RuntimeError(f"GitHub API failed at {endpoint}. Check access and rate limits, then retry.") from error
+    except subprocess.TimeoutExpired:
+        reason = f"timed out after {timeout:g}s"
+    except subprocess.CalledProcessError as error:
+        # Only report known categories and status codes. stderr may contain secrets.
+        stderr = error.stderr or ""
+        status = re.search(r"HTTP ([1-5][0-9]{2})\b", stderr)
+        reason = f"gh exit {error.returncode}"
+        if status:
+            reason += f", HTTP {status[1]}"
+        if "rate limit" in stderr.lower():
+            reason += ", rate limited"
+        elif "bad credentials" in stderr.lower():
+            reason += ", authentication failed"
+    except OSError as error:
+        reason = f"cannot run gh ({type(error).__name__})"
+    except ValueError:
+        reason = "invalid JSON response"
+    raise RuntimeError(f"GitHub API failed at {endpoint} ({reason}). Check access and rate limits, then retry.")
 
 
 def snapshot(now=None):
@@ -273,12 +289,19 @@ def snapshot(now=None):
             page += 1
         raise RuntimeError(f"Snapshot request budget exhausted at {endpoint}. Review pagination before retrying.")
 
-    issues = pages("issues?state=open")
-    pulls = pages("pulls?state=open")
+    def open_items(resource):
+        items = pages(f"{resource}?state=open")
+        # Offset pages can shift during a refresh. Reject detectable overlap.
+        if len({item["number"] for item in items}) != len(items):
+            raise RuntimeError(f"Duplicate entry in open {resource} during pagination. Retry the refresh.")
+        return items
+
+    issues = open_items("issues")
+    pulls = open_items("pulls")
     histories = {}
     for issue in issues:
         number = issue["number"]
-        if tracked(issue) and issue["assignees"] and number not in histories:
+        if tracked(issue) and issue["assignees"]:
             histories[number] = pages(f"issues/{number}/events")
     generated = render(issues, pulls, histories=histories, now=now)
     if time.monotonic() >= deadline:

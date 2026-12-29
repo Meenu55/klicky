@@ -51,6 +51,13 @@ to preview Markdown without publishing. Each run reads paginated open issues
 and PRs and one event history per assigned issue. Failed reads stop the update
 and unchanged output skips the write.
 
+GitHub lists and events can change during a refresh. If a matching assignment
+event falls after the refresh start time, the tracker shows `Unknown` until
+a later refresh can calculate the duration. Duplicate issue or PR numbers
+across pages stop publication. A skipped row may only appear on the next
+refresh. The tracker body is checked again before writing, but a concurrent
+edit between that check and the write can still be overwritten.
+
 Use the [contribution board](https://github.com/users/Muneer320/projects/1) to
 find available work and check its current status. Keep discussion on the original
 issue or pull request and link related work to avoid duplicates. Submit pull
