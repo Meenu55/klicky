@@ -326,6 +326,40 @@ class AssignmentTests(unittest.TestCase):
             tracker.main()
         self.assertEqual(api.call_count, 2)
 
+    def test_closure_between_pages_skips_a_row_without_a_duplicate(self):
+        # Start with 101 rows. Closing #1 moves #101 onto page one before
+        # page two is read. Both scans return 100 distinct but different IDs.
+        rows = [issue(n) for n in range(1, 102)]
+        for resource in ("issues", "pulls"):
+            prefix = [] if resource == "issues" else [[]]
+            with (
+                self.subTest(resource=resource),
+                patch("sys.argv", ["tracker", "--publish"]),
+                patch.object(tracker, "api", side_effect=prefix + [rows[:100], [], rows[1:], []]) as api,
+                self.assertRaisesRegex(RuntimeError, f"Open {resource} changed"),
+            ):
+                tracker.main()
+            self.assertTrue(all(len(call.args) == 1 for call in api.call_args_list))
+
+    def test_stable_multipage_list_reads_assignment_history_once(self):
+        rows = [issue(n) for n in range(1, 101)]
+        last = [issue(101, assignees=["sam"])]
+        with patch.object(tracker, "api", side_effect=[rows, last, rows, last, [], [event(24)]]) as api:
+            output = tracker.snapshot(NOW)
+        self.assertIn("[#101 Task 101]", group(output, "Assigned issues", 1))
+        self.assertEqual(api.call_count, 6)
+        self.assertIn("issues/101/events", api.call_args.args[0])
+
+    @patch.object(tracker, "MAX_SNAPSHOT_REQUESTS", 3)
+    def test_reconciliation_shares_snapshot_budget(self):
+        rows = [issue(n) for n in range(1, 101)]
+        with (
+            patch.object(tracker, "api", side_effect=[rows, [], rows]) as api,
+            self.assertRaisesRegex(RuntimeError, "budget exhausted at issues"),
+        ):
+            tracker.snapshot(NOW)
+        self.assertEqual(api.call_count, 3)
+
     def test_api_failure_preserves_status_without_raw_diagnostics(self):
         failure = subprocess.CalledProcessError(
             1, "gh", stderr="gh: API rate limit exceeded (HTTP 403) token=private-value"

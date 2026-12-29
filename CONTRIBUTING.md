@@ -53,9 +53,14 @@ and unchanged output skips the write.
 
 GitHub lists and events can change during a refresh. If a matching assignment
 event falls after the refresh start time, the tracker shows `Unknown` until
-a later refresh can calculate the duration. Duplicate issue or PR numbers
-across pages stop publication. A skipped row may only appear on the next
-refresh. The tracker body is checked again before writing, but a concurrent
+a later refresh can calculate the duration. When an open issue or PR list
+requires multiple requests, the tracker reads that list twice within the
+same time and request limits. Duplicate numbers in either read or different
+sets of numbers between reads stop publication. This catches rows skipped
+when a closure shifts page boundaries. The reads are still separate, so
+changes after verification can appear on the next refresh.
+
+The tracker body is checked again before writing, but a concurrent
 edit between that check and the write can still be overwritten.
 
 Use the [contribution board](https://github.com/users/Muneer320/projects/1) to

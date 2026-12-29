@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 REPOSITORY = "Muneer320/klicky"
 TRACKER = 396
+PAGE_SIZE = 100
 MAX_SNAPSHOT_REQUESTS = 150
 # Reserve 60s for three publication calls and 90s for checkout and overhead.
 SNAPSHOT_SECONDS = 150
@@ -279,21 +280,34 @@ def snapshot(now=None):
             seconds_left = deadline - time.monotonic()
             if seconds_left <= 0:
                 raise RuntimeError(f"Snapshot deadline reached at {endpoint}. Check API latency and retry.")
-            url = f"repos/{REPOSITORY}/{endpoint}{separator}per_page=100&page={page}"
+            url = f"repos/{REPOSITORY}/{endpoint}{separator}per_page={PAGE_SIZE}&page={page}"
             batch = api(url, timeout=min(20, seconds_left))
             if not isinstance(batch, list) or not all(isinstance(item, dict) for item in batch):
                 raise RuntimeError(f"Unexpected response for {endpoint}. Check GitHub API access.")
             rows.extend(batch)
-            if len(batch) < 100:
+            if len(batch) < PAGE_SIZE:
                 return rows
             page += 1
         raise RuntimeError(f"Snapshot request budget exhausted at {endpoint}. Review pagination before retrying.")
 
     def open_items(resource):
-        items = pages(f"{resource}?state=open")
-        # Offset pages can shift during a refresh. Reject detectable overlap.
-        if len({item["number"] for item in items}) != len(items):
-            raise RuntimeError(f"Duplicate entry in open {resource} during pagination. Retry the refresh.")
+        endpoint = f"{resource}?state=open"
+
+        def numbers(items):
+            ids = {item["number"] for item in items}
+            if len(ids) != len(items):
+                raise RuntimeError(f"Duplicate entry in open {resource} during pagination. Retry the refresh.")
+            return ids
+
+        items = pages(endpoint)
+        initial = numbers(items)
+        # A closure can shift a row onto an already-read page without a
+        # duplicate. Check membership even when the last page was empty.
+        if len(items) >= PAGE_SIZE:
+            current = pages(endpoint)
+            if numbers(current) != initial:
+                raise RuntimeError(f"Open {resource} changed during pagination. Retry the refresh.")
+            return current
         return items
 
     issues = open_items("issues")
