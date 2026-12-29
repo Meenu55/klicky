@@ -54,8 +54,11 @@ and unchanged output skips the write.
 GitHub lists and events can change during a refresh. If a matching assignment
 event falls after the refresh start time, the tracker shows `Unknown` until
 a later refresh can calculate the duration. When an open issue or PR list
-requires multiple requests, the tracker reads that list twice within the
-same time and request limits. Duplicate numbers in either read or different
+requires multiple requests, the tracker reads that list twice. The initial
+lists and assignment histories share 150 requests. Each second read gets
+at most as many requests as its first read. The entire snapshot is bounded
+by 300 requests and a single 150-second deadline. If a second read needs
+another page, the refresh stops. Duplicate numbers in either read or different
 sets of numbers between reads stop publication. This catches rows skipped
 when a closure shifts page boundaries. The reads are still separate, so
 changes after verification can appear on the next refresh.

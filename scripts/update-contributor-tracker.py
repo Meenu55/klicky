@@ -266,17 +266,19 @@ def api(endpoint, payload=None, *, timeout=20):
 
 def snapshot(now=None):
     now = now or datetime.now(timezone.utc)
-    # Share one request budget across all lists. Never render a truncated snapshot.
+    # Initial lists and histories share 150 requests. Each list can be
+    # rechecked once up to its original page count, under the same deadline.
     remaining = MAX_SNAPSHOT_REQUESTS
     deadline = time.monotonic() + SNAPSHOT_SECONDS
 
-    def pages(endpoint):
+    def pages(endpoint, *, recheck_pages=None):
         nonlocal remaining
         rows = []
         separator = "&" if "?" in endpoint else "?"
-        page = 1
-        while remaining:
-            remaining -= 1
+        limit = remaining if recheck_pages is None else recheck_pages
+        for page in range(1, limit + 1):
+            if recheck_pages is None:
+                remaining -= 1
             seconds_left = deadline - time.monotonic()
             if seconds_left <= 0:
                 raise RuntimeError(f"Snapshot deadline reached at {endpoint}. Check API latency and retry.")
@@ -287,7 +289,8 @@ def snapshot(now=None):
             rows.extend(batch)
             if len(batch) < PAGE_SIZE:
                 return rows
-            page += 1
+        if recheck_pages is not None:
+            raise RuntimeError(f"List grew during reconciliation at {endpoint}. Retry the refresh.")
         raise RuntimeError(f"Snapshot request budget exhausted at {endpoint}. Review pagination before retrying.")
 
     def open_items(resource):
@@ -299,12 +302,13 @@ def snapshot(now=None):
                 raise RuntimeError(f"Duplicate entry in open {resource} during pagination. Retry the refresh.")
             return ids
 
+        before = remaining
         items = pages(endpoint)
         initial = numbers(items)
         # A closure can shift a row onto an already-read page without a
         # duplicate. Check membership even when the last page was empty.
         if len(items) >= PAGE_SIZE:
-            current = pages(endpoint)
+            current = pages(endpoint, recheck_pages=before - remaining)
             if numbers(current) != initial:
                 raise RuntimeError(f"Open {resource} changed during pagination. Retry the refresh.")
             return current

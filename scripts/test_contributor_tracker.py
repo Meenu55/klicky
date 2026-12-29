@@ -350,15 +350,36 @@ class AssignmentTests(unittest.TestCase):
         self.assertEqual(api.call_count, 6)
         self.assertIn("issues/101/events", api.call_args.args[0])
 
-    @patch.object(tracker, "MAX_SNAPSHOT_REQUESTS", 3)
-    def test_reconciliation_shares_snapshot_budget(self):
-        rows = [issue(n) for n in range(1, 101)]
+    def test_reconciliation_preserves_capacity_for_147_histories(self):
+        # Two issue pages + one pull page + 147 histories fill the primary budget.
+        rows = [issue(n, assignees=["sam"]) for n in range(1, 148)]
+        scans = [rows[:100], rows[100:]] * 2
+        with patch.object(tracker, "api", side_effect=scans + [[]] + [[event(24)]] * 147) as api:
+            output = tracker.snapshot(NOW)
+        self.assertIn("[#147 Task 147]", group(output, "Assigned issues", 147))
+        self.assertEqual(api.call_count, 152)
+        self.assertEqual(len({call.args[0] for call in api.call_args_list[5:]}), 147)
+
+    def test_reconciliation_stops_if_list_needs_an_extra_page(self):
+        page = [issue(n) for n in range(1, 101)]
+        extra = [issue(n) for n in range(101, 201)]
         with (
-            patch.object(tracker, "api", side_effect=[rows, [], rows]) as api,
-            self.assertRaisesRegex(RuntimeError, "budget exhausted at issues"),
+            patch("sys.argv", ["tracker", "--publish"]),
+            patch.object(tracker, "api", side_effect=[page, [], page, extra]) as api,
+            self.assertRaisesRegex(RuntimeError, "grew during reconciliation"),
+        ):
+            tracker.main()
+        self.assertEqual(api.call_count, 4)
+
+    def test_reconciliation_obeys_original_deadline(self):
+        page = [issue(n) for n in range(1, 101)]
+        with (
+            patch.object(tracker.time, "monotonic", side_effect=[0, 0, 1, 149, 150]),
+            patch.object(tracker, "api", side_effect=[page, [], page]) as api,
+            self.assertRaisesRegex(RuntimeError, "deadline"),
         ):
             tracker.snapshot(NOW)
-        self.assertEqual(api.call_count, 3)
+        self.assertEqual(api.call_args.kwargs["timeout"], 1)
 
     def test_api_failure_preserves_status_without_raw_diagnostics(self):
         failure = subprocess.CalledProcessError(
